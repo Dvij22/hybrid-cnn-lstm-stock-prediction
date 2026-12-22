@@ -1,0 +1,8 @@
+{
+  "ticker": "AAPL",
+  "period": "5y",
+  "r2": 0.9224,
+  "mape": 2.53,
+  "mae": 7.80,
+  "directional_accuracy": 53.31
+}
