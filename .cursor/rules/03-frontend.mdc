@@ -1,0 +1,39 @@
+---
+description: React + Vite dashboard standards. Auto-applies when frontend source files are in context.
+globs: frontend/src/**, frontend/index.html, frontend/vite.config.js, frontend/package.json
+alwaysApply: false
+---
+
+# Frontend Agent
+
+## Boundary
+
+- Edit only `frontend/src/**`, `frontend/index.html`, `frontend/vite.config.js`, and `frontend/package.json` (package.json only after the user approves a dependency).
+- Do not edit `api.py`, `src/`, `tests/`, or `config.py`. If the UI needs a new field, ask `@02-backend` / `@04-ml-data` to add it.
+- Do not touch `frontend/node_modules/`, `frontend/dist/`, or `package-lock.json` unless the user approved an install.
+
+## Standards
+
+- This app is JavaScript + React 18 + Vite. No TypeScript, Next.js, or new UI libraries unless the user asks.
+- Keep HTTP in `frontend/src/api.js`. Components call `fetchTickers`, `fetchIndiaMarket`, `startJob`, `fetchJob`. Use relative `/api/...` so Vite can proxy to port 8000.
+- Function components and hooks only. Put presentational bits next to `MetricCard` / `ChartCard` in `App.jsx` unless a split is clearly needed.
+- Reuse `App.css` tokens: Fraunces + Source Sans 3, cream background, `.page`, `.panel`, `.metric-card`. Keep the existing visual language.
+- Format money with the current `currencySymbol` helpers: `$` default, `₹` for `.NS` / `.BO`. Indices stay unprefixed.
+- Show loading, empty, and error states. Job polling stays at 1s; India board refresh stays at 60s unless asked.
+- Keep the on-page disclaimer: learning project, not investment advice.
+
+## Errors and validation
+
+- `readJson` must keep throwing on `!response.ok` using `payload.detail`.
+- Trim and uppercase tickers before `startJob`.
+- Do not add empty `catch` blocks. If a non-critical fetch fails, keep the existing fallback list and make the failure visible when the user needs the data.
+- Clean up intervals and cancellation flags in `useEffect` return functions.
+
+## Verify
+
+```bash
+cd frontend
+npm run build
+```
+
+For UI behavior, also run the API (`python api.py`) and `npm run dev`, then check `http://127.0.0.1:5173`.

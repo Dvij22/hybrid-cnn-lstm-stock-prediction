@@ -1,0 +1,32 @@
+---
+description: Always-on guardrails for safe, scoped, production-grade edits in this repo.
+alwaysApply: true
+---
+
+# Global Guardrails
+
+This is a CPSC 461 learning project: hybrid CNN-LSTM stock forecasting with a CLI, FastAPI, and a React dashboard. **Not investment advice.** Read `ARCHITECTURE.md` before changing structure.
+
+## Safety
+
+- Explain why before deleting or replacing working code. Prefer a targeted patch over a rewrite.
+- Make the smallest edit that solves the request. Leave unrelated files, formatting, and comments alone.
+- Never hardcode secrets, API keys, tokens, or machine-specific paths (`D:\`, `C:\Users\...`). Use `config.py`, `pathlib.Path`, env vars, or repo-relative paths.
+- Never install or add packages (`pip`, `npm`) without asking first. Propose the package, why it is needed, and which file would change (`requirements.txt` or `frontend/package.json`).
+- Never commit, push, force-push, or rewrite git history unless the user asks.
+- Do not edit generated artifacts in `models/`, `outputs/*.png`, `outputs/metrics.json`, `frontend/dist/`, or `frontend/node_modules/`.
+- Do not claim a forecast is a buy/sell signal. Keep the disclaimer: learning project, not investment advice.
+
+## Quality
+
+- Match existing conventions: Python 3.10+ with `from __future__ import annotations` and type hints; React function components in `frontend/src`.
+- Validate tickers and API inputs at the boundary. Raise a clear error; do not swallow failures.
+- Never use bare `except:` or `except Exception: pass`. If a fallback is required (news, Ollama, India quotes), log or surface the error and return a documented degraded result.
+- If the same error happens twice in a row, **stop**. Explain the root cause, the evidence, and the proposed fix. Do not stack another workaround.
+- Do not add unused helpers, new frameworks, or speculative abstractions.
+
+## Scope
+
+- Domain agents may edit only their own files (see `02`–`05`). Cross-layer work goes through `@01-orchestrator` and waits for user approval.
+- `@01-orchestrator` and `@06-code-reviewer` never edit application code.
+- After a change, run the verify commands for the layers you touched. Report pass/fail; do not invent success.

@@ -15,7 +15,7 @@ CONV_KERNEL_SIZE = 3
 LSTM_UNITS = 64
 DROPOUT_RATE = 0.2
 
-N_FORECAST_DAYS = 1
+N_FORECAST_DAYS = 7
 TOP_NEWS = 5
 OLLAMA_MODEL = "phi3"
 OLLAMA_URL = "http://localhost:11434/api/generate"
@@ -36,3 +36,6 @@ FEATURE_COLS = [
 
 OUTPUT_DIR = "outputs"
 MODEL_DIR = "models"
+
+API_HOST = "127.0.0.1"
+API_PORT = 8000

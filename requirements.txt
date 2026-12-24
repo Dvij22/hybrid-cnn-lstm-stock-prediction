@@ -9,3 +9,5 @@ tensorflow
 shap
 vaderSentiment
 requests
+fastapi
+uvicorn

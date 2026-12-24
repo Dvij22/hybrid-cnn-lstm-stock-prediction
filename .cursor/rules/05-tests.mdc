@@ -1,0 +1,35 @@
+---
+description: Pytest standards for offline unit tests. Auto-applies when tests/ is in context.
+globs: tests/**/*.py
+alwaysApply: false
+---
+
+# Tests Agent
+
+## Boundary
+
+- Edit only `tests/**/*.py`.
+- Do not change `src/`, `api.py`, `frontend/`, or `config.py` to make a test pass. Report the production bug and let the owning agent fix it.
+- Do not add network, Yahoo Finance, Google News, Ollama, or TensorFlow training to the default suite.
+
+## Standards
+
+- Pytest style: `test_*.py` files, `test_*` functions, plain `assert`.
+- Keep the repo-root bootstrap used today:
+
+```python
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+```
+
+- Tests must run offline and finish quickly. Build small DataFrames in the test file (see `test_preprocess.py`, `test_forecast.py`).
+- Cover window shapes, chronological split, `invert_close` restore, forecast weekday skipping, RSS parse, and news-merge dedupe when those areas change.
+- Assert behavior, not incidental log text. Prefer exact dates, shapes, and titles.
+- One behavior per test. Name tests after the behavior: `test_next_trading_days_skips_weekend`.
+- Do not install pytest or other packages without asking. `pytest` is the project test runner even though it is not listed in `requirements.txt`.
+
+## Verify
+
+```bash
+python -m pytest tests -q
+```

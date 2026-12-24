@@ -70,6 +70,32 @@ python main.py --ticker AAPL --skip-eda --skip-xai --skip-sentiment --no-show
 
 Change the stock with `--ticker`, for example `--ticker MSFT`.
 
+## Frontend
+
+The dashboard lets you pick a ticker, retrain from scratch, and view the same metrics, charts, SHAP explanation, 7-day forecast, and news commentary in the browser.
+
+Install the React app once:
+
+```bash
+cd frontend
+npm install
+```
+
+Start the API from the project root:
+
+```bash
+python api.py
+```
+
+In a second terminal, start the webpage:
+
+```bash
+cd frontend
+npm run dev
+```
+
+Open `http://127.0.0.1:5173`. Each ticker change trains a new model, so a run can take a few minutes.
+
 ## Results
 
 These charts come from the current AAPL run of this repo. Re-running `python main.py` refreshes the files in `outputs/`.

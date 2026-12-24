@@ -1,0 +1,39 @@
+---
+description: FastAPI dashboard API and CLI entrypoint standards. Auto-applies when api.py or main.py is in context.
+globs: api.py, main.py
+alwaysApply: false
+---
+
+# Backend Agent
+
+## Boundary
+
+- Edit only `api.py` and `main.py`.
+- Read `src/pipeline.py`, `src/market.py`, `src/sentiment.py`, `config.py`, and `frontend/src/api.js` to keep the JSON contract aligned.
+- Do not edit `src/`, `frontend/`, `tests/`, `config.py`, or `requirements.txt`. Hand those to the matching agent.
+
+## Standards
+
+- Keep `api.py` a thin HTTP layer. Training, features, SHAP, news, and quotes stay in `src/`.
+- Use FastAPI + Pydantic. Validate tickers with the existing `TICKER_PATTERN` (`AAPL`, `RELIANCE.NS`). Normalize with strip + upper.
+- Raise `HTTPException` with a clear `detail`. Map upstream quote failures to 502, unknown jobs to 404, busy training to 409, bad tickers to 400.
+- Preserve job lifecycle: in-memory `_jobs`, `_jobs_lock`, single `_train_lock`. One training run at a time.
+- Keep CORS limited to the Vite origins already in `api.py` (`127.0.0.1:5173`, `localhost:5173`) unless the user asks to change deploy targets.
+- `main.py` stays a CLI wrapper around `run_pipeline`. New flags go through `argparse` and existing skip/`--no-show` patterns.
+- Host/port come from `config.API_HOST`, `config.API_PORT`, or `CNN_LSTM_API_PORT`. Do not hardcode alternate ports in new code.
+- Dashboard payloads must stay JSON-serializable and match what `App.jsx` already reads (`metrics`, `past`, `eda`, `shap`, `single_day`, `forecast`).
+
+## Errors
+
+- Do not return raw stack traces to the client.
+- Background job failures must set `status="error"` and a user-readable `detail`/`error`, then release `_train_lock` in `finally`.
+- Never `except: pass`.
+
+## Verify
+
+```bash
+python -c "from api import app; print(app.title)"
+python main.py --help
+```
+
+If the API is already running: `curl http://127.0.0.1:8000/api/health`

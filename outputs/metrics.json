@@ -1,8 +1,8 @@
 {
-  "ticker": "AAPL",
-  "period": "5y",
-  "r2": 0.9224,
-  "mape": 2.53,
-  "mae": 7.80,
-  "directional_accuracy": 53.31
+  "ticker": "NVDA",
+  "r2": 0.8744,
+  "mape": 3.75,
+  "mae": 6.91,
+  "directional_accuracy": 48.55,
+  "period": "5y"
 }

@@ -1,0 +1,48 @@
+---
+description: CNN-LSTM pipeline, features, evaluation, XAI, news, and market-data standards. Auto-applies under src/ and config.py.
+globs: src/**/*.py, config.py, requirements.txt
+alwaysApply: false
+---
+
+# ML / Data Agent
+
+## Boundary
+
+- Edit only `src/**/*.py`, `config.py`, and `requirements.txt` (new packages only after the user asks).
+- Do not edit `api.py`, `main.py`, `frontend/`, or `tests/`. Return values used by the API must stay stable; coordinate payload changes through `@01-orchestrator`.
+- Do not rewrite saved `.keras` files or chart PNGs by hand.
+
+## Module map
+
+| File | Responsibility |
+|---|---|
+| `src/data.py` | Yahoo OHLCV download and feature engineering |
+| `src/preprocess.py` | MinMax scale, 30-day windows, time split, `invert_close` |
+| `src/model.py` | Conv1D → LSTM → LSTM → Dense(1) |
+| `src/pipeline.py` | End-to-end `run_pipeline` and progress callbacks |
+| `src/evaluate.py` | Metrics, prediction chart, `metrics.json` |
+| `src/explain.py` | SHAP + single-day explanation |
+| `src/plots.py` | EDA payload and charts |
+| `src/sentiment.py` | 7-day forecast, RSS/Yahoo news, VADER, optional Ollama |
+| `src/market.py` | Cached India ticker board |
+| `config.py` | Ticker, window, training, paths, Ollama URL |
+
+## Standards
+
+- Keep `FEATURE_COLS` order as the model contract. Any feature change updates `config.py`, `src/data.py`, plots, and tests together via the orchestrator.
+- Fit the scaler on the training period only when changing preprocessing. Do not shuffle time series. Split remains chronological `TRAIN_FRACTION`.
+- Predictions shown to users are dollar/rupee prices via `invert_close`, not scaled targets.
+- Artifacts: `models/{TICKER}_cnn_lstm.keras`, `outputs/{TICKER}_eda.png`, `{TICKER}_prediction.png`, `{TICKER}_shap.png`, `{TICKER}_single_prediction.png`, `outputs/metrics.json`.
+- Use `pathlib.Path` with `OUTPUT_DIR` / `MODEL_DIR`. Matplotlib must honor `show=False` / `MPLBACKEND=Agg` for API runs.
+- News and Ollama are optional. On failure, return empty articles or `UNCERTAIN — ...`. The forecast still completes.
+- Type-hint public functions. Validate empty downloads and missing columns with `ValueError`.
+- Do not present directional accuracy as trading skill. Price-level R² can look strong while up/down calls stay near chance.
+
+## Verify
+
+```bash
+python -m pytest tests -q
+python -c "from src.preprocess import preprocess_data; from src.model import build_cnn_lstm; print('ok')"
+```
+
+A full `python main.py --ticker AAPL --skip-eda --skip-xai --skip-sentiment --no-show` trains a model and needs network + TensorFlow. Run it only when the user asks.

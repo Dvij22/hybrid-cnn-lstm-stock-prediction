@@ -62,13 +62,19 @@ class StockXAI:
         self.y_pred_scaled = model.predict(X_test, verbose=0).flatten()
         self.y_pred = invert_close(self.y_pred_scaled, scaler, feature_cols, target_idx)
         self.y_true = invert_close(y_test, scaler, feature_cols, target_idx)
+        self._shap_values = None
+        self._shap_importance = None
+        self._single_cache = {}
 
     def _pred_fn(self, X):
         X3 = X.reshape(-1, self.window, self.n_features)
         return self.model.predict(X3, verbose=0).flatten()
 
-    def shap_feature_importance(self, output_dir: Path, show: bool = True, n_background=80, n_explain=60):
+    def compute_shap_importance(self, n_background=80, n_explain=60) -> list[dict]:
         """Global feature importance via SHAP KernelExplainer."""
+        if self._shap_importance is not None:
+            return self._shap_importance
+
         bg = self.X_train[:n_background].reshape(n_background, -1)
         expl = self.X_test[:n_explain].reshape(n_explain, -1)
 
@@ -76,6 +82,18 @@ class StockXAI:
         shap_values = explainer.shap_values(expl, nsamples=100)
         sv = shap_values.reshape(n_explain, self.window, self.n_features)
         mean_abs = np.abs(sv).mean(axis=(0, 1))
+        order = np.argsort(mean_abs)[::-1]
+        self._shap_values = sv
+        self._shap_importance = [
+            {"feature": self.feature_cols[i], "importance": round(float(mean_abs[i]), 6)}
+            for i in order
+        ]
+        return self._shap_importance
+
+    def shap_feature_importance(self, output_dir: Path, show: bool = True, n_background=80, n_explain=60):
+        """Global feature importance via SHAP KernelExplainer."""
+        importance = self.compute_shap_importance(n_background=n_background, n_explain=n_explain)
+        mean_abs = {item["feature"]: item["importance"] for item in importance}
 
         fig, ax = plt.subplots(figsize=(10, 6))
         fig.suptitle(
@@ -85,11 +103,11 @@ class StockXAI:
             color=PAL["text"],
         )
 
-        order = np.argsort(mean_abs)[::-1]
+        ordered_features = [item["feature"] for item in importance]
         colors = plt.cm.plasma(np.linspace(0.2, 0.85, self.n_features))
         ax.barh(
-            [self.feature_cols[i] for i in order[::-1]],
-            mean_abs[order[::-1]],
+            ordered_features[::-1],
+            [mean_abs[name] for name in ordered_features[::-1]],
             color=colors[::-1],
         )
         ax.set_xlabel("Mean |SHAP value|")
@@ -103,23 +121,27 @@ class StockXAI:
         if show:
             plt.show()
         plt.close(fig)
+        return self._shap_values
 
-        self._shap_values = sv
-        return sv
-
-    def explain_single_prediction(self, output_dir: Path, day_index: int = 0, show: bool = True):
-        """Panel for one prediction: feature impact, uncertainty, and a short summary."""
+    def compute_single_prediction(self, day_index: int = 0, date: str | None = None) -> dict:
+        """Return numbers for one test-day explanation."""
+        day_index = int(np.clip(day_index, 0, len(self.X_test) - 1))
+        cached = self._single_cache.get(day_index)
+        if cached is not None:
+            result = dict(cached)
+            result["date"] = date
+            return result
         X_single = self.X_test[[day_index]]
 
         mc_preds = np.array(
             [self.model(X_single, training=True).numpy().flatten()[0] for _ in range(200)]
         )
         mc_inv = invert_close(mc_preds, self.scaler, self.feature_cols, self.target_idx)
-        pred_mean = mc_inv.mean()
-        pred_std = mc_inv.std()
-        pred_lo = np.percentile(mc_inv, 5)
-        pred_hi = np.percentile(mc_inv, 95)
-        actual = self.y_true[day_index]
+        pred_mean = float(mc_inv.mean())
+        pred_std = float(mc_inv.std())
+        pred_lo = float(np.percentile(mc_inv, 5))
+        pred_hi = float(np.percentile(mc_inv, 95))
+        actual = float(self.y_true[day_index])
 
         base_pred = self.model.predict(X_single, verbose=0).flatten()[0]
         impacts = []
@@ -128,20 +150,67 @@ class StockXAI:
             altered[:, :, fi] = 0
             impacts.append(base_pred - self.model.predict(altered, verbose=0).flatten()[0])
         impacts = np.array(impacts)
+        order = np.argsort(np.abs(impacts))[::-1]
+
+        top_up = top_down = "—"
+        for i in order:
+            if impacts[i] > 0 and top_up == "—":
+                top_up = self.feature_cols[i]
+            if impacts[i] < 0 and top_down == "—":
+                top_down = self.feature_cols[i]
+        direction = "UP" if pred_mean > actual else "DOWN"
+        conf_label = "high" if pred_std > 5 else "moderate" if pred_std > 2 else "low"
+        narrative = (
+            f"The model predicted {direction} versus the actual close of ${actual:.2f}, "
+            f"with {top_up} as the strongest upward driver. "
+            f"{conf_label.capitalize()} uncertainty: ±${pred_std:.2f}."
+        )
+        result = {
+            "day_index": day_index,
+            "date": date,
+            "predicted": round(pred_mean, 2),
+            "actual": round(actual, 2),
+            "error": round(abs(pred_mean - actual), 2),
+            "std": round(pred_std, 2),
+            "low": round(pred_lo, 2),
+            "high": round(pred_hi, 2),
+            "direction_vs_actual": direction,
+            "confidence": conf_label,
+            "top_up": top_up,
+            "top_down": top_down,
+            "narrative": narrative,
+            "impacts": [
+                {"feature": self.feature_cols[i], "impact": round(float(impacts[i]), 6)}
+                for i in order
+            ],
+            "mc_samples": [round(float(value), 2) for value in mc_inv],
+        }
+        self._single_cache[day_index] = dict(result)
+        return result
+
+    def explain_single_prediction(self, output_dir: Path, day_index: int = 0, show: bool = True, date: str | None = None):
+        """Panel for one prediction: feature impact, uncertainty, and a short summary."""
+        explanation = self.compute_single_prediction(day_index=day_index, date=date)
+        impacts = {item["feature"]: item["impact"] for item in explanation["impacts"]}
+        ordered = [item["feature"] for item in explanation["impacts"]]
+        pred_mean = explanation["predicted"]
+        pred_std = explanation["std"]
+        pred_lo = explanation["low"]
+        pred_hi = explanation["high"]
+        actual = explanation["actual"]
+        mc_inv = np.array(explanation["mc_samples"])
 
         fig = plt.figure(figsize=(18, 11))
         gs = gridspec.GridSpec(2, 3, figure=fig, hspace=0.5, wspace=0.4)
         fig.suptitle(
-            f"{self.ticker}  ·  Single Prediction Explainer  [Test Day {day_index}]",
+            f"{self.ticker}  ·  Single Prediction Explainer  [Test Day {explanation['day_index']}]",
             fontsize=14,
             fontweight="bold",
             color=PAL["text"],
         )
 
         ax_a = fig.add_subplot(gs[0, :2])
-        order = np.argsort(np.abs(impacts))[::-1]
-        imp_ord = impacts[order]
-        ax_a.barh([self.feature_cols[i] for i in order[::-1]], imp_ord[::-1])
+        ax_a.barh(ordered[::-1], [impacts[name] for name in ordered[::-1]])
         ax_a.axvline(0, color=PAL["subtext"], linewidth=1)
         ax_a.set_title("Feature Impact\n(+ve = pushes price UP  |  -ve = pushes price DOWN)", fontweight="bold")
         ax_a.set_xlabel("Change in predicted price (scaled)")
@@ -160,27 +229,19 @@ class StockXAI:
 
         ax_d = fig.add_subplot(gs[1, :])
         ax_d.axis("off")
-        top_up = top_down = "—"
-        for i in order:
-            if impacts[i] > 0 and top_up == "—":
-                top_up = self.feature_cols[i]
-            if impacts[i] < 0 and top_down == "—":
-                top_down = self.feature_cols[i]
-        direction = "UP" if pred_mean > actual else "DOWN"
-        conf_label = "high" if pred_std > 5 else "moderate" if pred_std > 2 else "low"
         narrative = (
             f"PREDICTION SUMMARY\n{'─' * 30}\n"
             f"Predicted : ${pred_mean:>8.2f}\n"
             f"Actual    : ${actual:>8.2f}\n"
-            f"Error     : ${abs(pred_mean - actual):>8.2f}\n"
+            f"Error     : ${explanation['error']:>8.2f}\n"
             f"Confidence: ±${pred_std:.2f} (1σ)\n"
             f"90% Range : ${pred_lo:.1f} – ${pred_hi:.1f}\n\n"
             f"KEY DRIVERS\n{'─' * 30}\n"
-            f"Bullish : {top_up}\nBearish : {top_down}\n\n"
+            f"Bullish : {explanation['top_up']}\nBearish : {explanation['top_down']}\n\n"
             f"NARRATIVE\n{'─' * 30}\n"
-            f"Model predicted {direction}\n"
-            f"driven by {top_up}.\n"
-            f"{conf_label.capitalize()} uncertainty."
+            f"Model predicted {explanation['direction_vs_actual']}\n"
+            f"driven by {explanation['top_up']}.\n"
+            f"{explanation['confidence'].capitalize()} uncertainty."
         )
         ax_d.text(
             0.05,
