@@ -11,10 +11,10 @@ config.py              Tickers, window, training, paths, API host/port, Ollama
 requirements.txt       Python deps (numpy, pandas, yfinance, tensorflow, fastapi, …)
 src/
   data.py              Yahoo OHLCV download + RSI/ATR/lag features
-  preprocess.py        MinMax scale, 30-day windows, time split, invert_close
+  preprocess.py        Train-only MinMax scale, embargoed train/val/test windows, invert_close
   model.py             Conv1D → LSTM → LSTM → Dense(1)
   pipeline.py          Train/eval/XAI/forecast orchestration
-  evaluate.py          R², MAPE, MAE, directional accuracy, metrics.json
+  evaluate.py          Price metrics, direction vs previous close, persistence/drift skill
   explain.py           SHAP importance + single-day MC dropout panel
   plots.py             EDA correlation + RSI payload/charts
   sentiment.py         7-day forecast, Yahoo/Google news, VADER, Ollama
@@ -25,7 +25,7 @@ frontend/              React 18 + Vite + Recharts dashboard
   vite.config.js       Dev server 5173, /api proxy → 127.0.0.1:8000
 tests/                 Offline pytest (no Yahoo, no TF training)
 models/                {TICKER}_cnn_lstm.keras
-outputs/               Charts and metrics.json
+outputs/               Charts, {TICKER}_metrics.json, and latest metrics.json
 ```
 
 There is no database. Jobs live in process memory. Artifacts are files on disk.
@@ -58,7 +58,9 @@ Training is always fresh for the requested ticker. One API job may run at a time
 - Python modules/functions: `snake_case`. Constants: `UPPER_SNAKE` in `config.py`.
 - Tickers: Yahoo symbols, uppercased (`AAPL`, `RELIANCE.NS`). Artifact prefix is the ticker.
 - Features (`FEATURE_COLS`): Open, High, Low, Close, Volume, Log_Return, RSI_14, ATR_14, Lag_Return_1..3.
-- Target: next-day **Close**, inverse-scaled to price. Window size 30. Chronological 80/20 split.
+- Target: next-day **Close**, inverse-scaled to price. Window size 30. Reserve a chronological 70/15/15 train/val/test split first, then drop a 30-sample embargo at both cuts. Each split keeps at least one sample. Scaler fits on the training period only. Early stopping uses validation, not test.
+- Training periods are `2y`, `5y`, `10y`, and `max`. Shorter Yahoo windows are rejected because they cannot support the embargoed split.
+- Directional accuracy compares predicted and actual closes with the previous close. Flat moves (`close == prev_close`) are their own class. Persistence and drift are reported as baselines; skill is `1 - MAE_model / MAE_baseline`.
 - API routes under `/api`: `/health`, `/tickers`, `/news/{ticker}`, `/market/india`, `/jobs`, `/jobs/{job_id}`.
 - Pipeline JSON used by the UI: `metrics`, `loss`, `past`, `eda`, `shap`, `single_day`, `forecast`, `disclaimer`.
 - React: function components; HTTP only in `frontend/src/api.js`; styles in `frontend/src/App.css`.

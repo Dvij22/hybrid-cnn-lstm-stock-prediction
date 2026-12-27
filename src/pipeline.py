@@ -9,6 +9,7 @@ from typing import Callable
 from tensorflow.keras.callbacks import Callback, EarlyStopping
 
 from config import (
+    ALLOWED_PERIODS,
     BATCH_SIZE,
     EARLY_STOPPING_PATIENCE,
     EPOCHS,
@@ -16,12 +17,13 @@ from config import (
     N_FORECAST_DAYS,
     OUTPUT_DIR,
     PERIOD,
+    RANDOM_SEED,
     TOP_NEWS,
     TRAIN_FRACTION,
     WINDOW_SIZE,
 )
 from src.data import download_and_engineer_features
-from src.evaluate import build_past_payload, evaluate_and_plot, score_predictions
+from src.evaluate import build_past_payload, evaluate_and_plot, round_metrics, score_predictions
 from src.explain import StockXAI
 from src.model import build_cnn_lstm
 from src.plots import build_eda_payload, perform_eda
@@ -55,6 +57,18 @@ def _notify(progress: ProgressFn | None, stage: str, percent: int, detail: str) 
         progress(stage, percent, detail)
 
 
+def set_seeds(seed: int = RANDOM_SEED) -> None:
+    """Seed Python, NumPy, and TensorFlow for more repeatable training."""
+    import random
+
+    import numpy as np
+    import tensorflow as tf
+
+    random.seed(seed)
+    np.random.seed(seed)
+    tf.keras.utils.set_random_seed(seed)
+
+
 def run_pipeline(
     ticker: str,
     period: str = PERIOD,
@@ -79,6 +93,12 @@ def run_pipeline(
     model_dir.mkdir(parents=True, exist_ok=True)
 
     ticker = ticker.upper().strip()
+    period = period.strip().lower()
+    if period not in ALLOWED_PERIODS:
+        raise ValueError(
+            f"Period {period!r} is too short for the embargoed split. Use 2y, 5y, 10y, or max."
+        )
+    set_seeds()
     _notify(progress, "download", 4, f"Downloading {ticker} ({period})")
     print(f"Downloading {ticker} ({period})...")
     df = download_and_engineer_features(ticker, period)
@@ -91,7 +111,11 @@ def run_pipeline(
             perform_eda(df, ticker, output_dir, show=show)
 
     _notify(progress, "preprocess", 14, "Scaling features and building 30-day windows")
-    X_train, y_train, X_test, y_test, scaler, feature_cols, target_idx = preprocess_data(df)
+    split = preprocess_data(df)
+    X_train, y_train = split.X_train, split.y_train
+    X_val, y_val = split.X_val, split.y_val
+    X_test, y_test = split.X_test, split.y_test
+    scaler, feature_cols, target_idx = split.scaler, split.feature_cols, split.target_idx
     model = build_cnn_lstm((X_train.shape[1], X_train.shape[2]))
     if verbose_train:
         model.summary()
@@ -104,7 +128,7 @@ def run_pipeline(
     history = model.fit(
         X_train,
         y_train,
-        validation_data=(X_test, y_test),
+        validation_data=(X_val, y_val),
         epochs=EPOCHS,
         batch_size=BATCH_SIZE,
         verbose=verbose_train,
@@ -116,7 +140,10 @@ def run_pipeline(
         model.save(model_path)
         print(f"Saved model: {model_path}")
 
-    test_dates = df.index[WINDOW_SIZE + len(X_train) :]
+    test_dates = df.index[split.test_target_idx]
+    close = df["Close"].to_numpy()
+    prev_close = close[split.test_target_idx - 1]
+    train_close = close[: int(split.train_target_idx[-1]) + 1]
     single_day = None
     shap_importance = None
     if not skip_xai:
@@ -133,7 +160,9 @@ def run_pipeline(
             xai.shap_feature_importance(output_dir, show=show)
 
     _notify(progress, "evaluate", 90, "Scoring past test-day predictions")
-    scored = score_predictions(model, X_test, y_test, scaler, feature_cols, target_idx)
+    scored = score_predictions(
+        model, X_test, y_test, scaler, feature_cols, target_idx, prev_close, train_close
+    )
     metrics = scored["metrics"]
     if save_artifacts:
         evaluate_and_plot(
@@ -146,6 +175,8 @@ def run_pipeline(
             target_idx,
             ticker,
             output_dir,
+            prev_close,
+            train_close,
             show=show,
             dates=test_dates,
             period=period,
@@ -153,8 +184,10 @@ def run_pipeline(
     else:
         print(f"R2 Score: {metrics['r2']:.4f}")
         print(f"MAPE: {metrics['mape']:.2f}%")
-        print(f"Average dollar error: ${metrics['mae']:.2f}")
+        print(f"Average price error: {metrics['mae']:.2f}")
         print(f"Directional Accuracy: {metrics['directional_accuracy']:.2f}%")
+        print(f"Persistence MAE: {metrics['persistence_mae']:.2f}")
+        print(f"Skill vs persistence: {metrics['skill_vs_persistence']:.4f}")
 
     sentiment = None
     if not skip_sentiment:
@@ -201,12 +234,7 @@ def run_pipeline(
         "train_fraction": TRAIN_FRACTION,
         "last_close": round(float(df["Close"].iloc[-1]), 2),
         "last_date": df.index[-1].strftime("%Y-%m-%d"),
-        "metrics": {
-            "r2": round(metrics["r2"], 4),
-            "mape": round(metrics["mape"], 2),
-            "mae": round(metrics["mae"], 2),
-            "directional_accuracy": round(metrics["directional_accuracy"], 2),
-        },
+        "metrics": round_metrics(metrics),
         "loss": {
             "train": [round(float(value), 6) for value in history.history["loss"]],
             "val": [round(float(value), 6) for value in history.history["val_loss"]],

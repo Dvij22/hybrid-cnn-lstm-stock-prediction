@@ -98,14 +98,7 @@ Open `http://127.0.0.1:5173`. Each ticker change trains a new model, so a run ca
 
 ## Results
 
-These charts come from the current AAPL run of this repo. Re-running `python main.py` refreshes the files in `outputs/`.
-
-| Metric | This run | Plain meaning |
-|---|---:|---|
-| R² | 0.9224 | Predicted prices followed the actual price path closely. |
-| MAPE | 2.53% | The average miss was about 2.5% of the stock price. |
-| Average dollar error | $7.80 | Each next-day price guess was off by about $7.80. |
-| Directional accuracy | 53.31% | Up/down calls were only a little better than guessing. |
+The charts below are saved artifacts from an earlier AAPL run. They are illustrations, not a current scorecard. Re-running `python main.py` refreshes the files in `outputs/`. Read R² together with directional accuracy and skill versus the persistence baseline. Price-level R² can look strong even when the model does not beat “tomorrow equals today.”
 
 ### Data check
 
@@ -137,10 +130,11 @@ The test report prints:
 
 - **R²**: how closely predicted prices follow the actual price path. Closer to 1 is a tighter fit.
 - **MAPE**: average miss as a percent of the actual price.
-- **Average dollar error**: average miss in dollars, which is easier to read than MAPE.
-- **Directional accuracy**: how often the model got up versus down right. Near 50% is close to guessing.
+- **Average price error**: average miss in the ticker’s currency, which is easier to read than MAPE.
+- **Directional accuracy**: how often the predicted close and the actual close moved the same way versus the previous close. A flat close (`close == previous close`) counts as its own class. Near 50% is close to guessing.
+- **Persistence / drift MAE** and **skill vs persistence**: whether the model beat a naive “tomorrow equals today” forecast. Positive skill means lower error than that baseline.
 
-Charts are written to `outputs/`. The trained model is written to `models/`. The latest scores are also saved in `outputs/metrics.json`.
+Charts are written to `outputs/`. The trained model is written to `models/`. Scores are saved in `outputs/{TICKER}_metrics.json` and copied to `outputs/metrics.json` for the latest run.
 
 ## Notes on the original results
 

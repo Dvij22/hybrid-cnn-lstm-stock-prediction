@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import threading
@@ -17,12 +18,15 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from config import API_HOST, API_PORT, PERIOD, TICKER
+from config import ALLOWED_PERIODS, API_HOST, API_PORT, PERIOD, TICKER
 from src.market import fetch_india_board
 from src.pipeline import run_pipeline
 from src.sentiment import fetch_news_bundle
 
+logger = logging.getLogger("cnn_lstm.api")
 TICKER_PATTERN = re.compile(r"^[A-Z0-9.\-^=]{1,20}$")
+JOB_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+PERIOD_SET = set(ALLOWED_PERIODS)
 FRONTEND_DIST = Path(__file__).resolve().parent / "frontend" / "dist"
 POPULAR_TICKERS = ["AAPL", "MSFT", "NVDA", "TSLA", "AMZN", "GOOGL", "META", "JPM"]
 INDIA_TICKERS = [
@@ -55,9 +59,32 @@ class TrainRequest(BaseModel):
 
 def _normalize_ticker(raw: str) -> str:
     ticker = raw.strip().upper()
-    if not TICKER_PATTERN.match(ticker):
+    if ".." in ticker or not TICKER_PATTERN.match(ticker):
         raise HTTPException(status_code=400, detail="Enter a Yahoo Finance ticker such as AAPL or RELIANCE.NS.")
     return ticker
+
+
+def _normalize_period(raw: str) -> str:
+    period = raw.strip().lower()
+    if period not in PERIOD_SET:
+        raise HTTPException(
+            status_code=400,
+            detail="Use a period of 2y, 5y, 10y, or max so the train/val/test split has enough history.",
+        )
+    return period
+
+
+def resolve_frontend_file(full_path: str, dist_dir: Path | None = None) -> Path | None:
+    """Return a file under the frontend dist root, or None if the path is unsafe or missing."""
+    dist_root = (dist_dir or FRONTEND_DIST).resolve()
+    candidate = (dist_root / full_path).resolve()
+    try:
+        candidate.relative_to(dist_root)
+    except ValueError:
+        return None
+    if candidate.is_file():
+        return candidate
+    return None
 
 
 def _set_job(job_id: str, **fields) -> None:
@@ -96,8 +123,20 @@ def _run_job(job_id: str, ticker: str, period: str) -> None:
             detail="Finished",
             result=result,
         )
-    except Exception as exc:
-        _set_job(job_id, status="error", stage="error", percent=0, detail=str(exc), error=str(exc))
+    except ValueError as exc:
+        logger.exception("Training job %s failed", job_id)
+        message = str(exc) if str(exc).startswith("Not enough price history") else "Training failed."
+        _set_job(job_id, status="error", stage="error", percent=0, detail=message, error=message)
+    except Exception:
+        logger.exception("Training job %s failed", job_id)
+        _set_job(
+            job_id,
+            status="error",
+            stage="error",
+            percent=0,
+            detail="Training failed.",
+            error="Training failed.",
+        )
     finally:
         _train_lock.release()
 
@@ -129,12 +168,14 @@ def india_market() -> dict:
     try:
         return fetch_india_board()
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Could not load Indian market quotes: {exc}") from exc
+        logger.exception("Could not load Indian market quotes")
+        raise HTTPException(status_code=502, detail="Could not load Indian market quotes.") from exc
 
 
 @app.post("/api/jobs")
 def start_job(payload: TrainRequest) -> dict:
     ticker = _normalize_ticker(payload.ticker)
+    period = _normalize_period(payload.period)
     with _jobs_lock:
         busy = any(job.get("status") in {"queued", "running"} for job in _jobs.values())
     if busy or _train_lock.locked():
@@ -149,17 +190,19 @@ def start_job(payload: TrainRequest) -> dict:
         percent=0,
         detail=f"Queued a fresh {ticker} training run",
         ticker=ticker,
-        period=payload.period,
+        period=period,
         result=None,
         error=None,
     )
-    thread = threading.Thread(target=_run_job, args=(job_id, ticker, payload.period), daemon=True)
+    thread = threading.Thread(target=_run_job, args=(job_id, ticker, period), daemon=True)
     thread.start()
     return {"id": job_id, "ticker": ticker, "status": "queued"}
 
 
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str) -> dict:
+    if not JOB_ID_PATTERN.match(job_id):
+        raise HTTPException(status_code=404, detail="Unknown training job.")
     with _jobs_lock:
         job = _jobs.get(job_id)
         if job is None:
@@ -183,9 +226,14 @@ if FRONTEND_DIST.exists():
     def serve_frontend(full_path: str):
         if full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="Not found")
-        candidate = FRONTEND_DIST / full_path
-        if full_path and candidate.exists() and candidate.is_file():
-            return FileResponse(candidate)
+        if full_path:
+            safe_file = resolve_frontend_file(full_path)
+            if safe_file is not None:
+                return FileResponse(safe_file)
+            try:
+                (FRONTEND_DIST / full_path).resolve().relative_to(FRONTEND_DIST.resolve())
+            except ValueError:
+                raise HTTPException(status_code=404, detail="Not found")
         return FileResponse(FRONTEND_DIST / "index.html")
 
 

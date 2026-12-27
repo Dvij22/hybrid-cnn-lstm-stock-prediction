@@ -3,7 +3,12 @@
 TICKER = "AAPL"
 PERIOD = "5y"
 WINDOW_SIZE = 30
-TRAIN_FRACTION = 0.80
+TRAIN_FRACTION = 0.70
+VAL_FRACTION = 0.15
+SPLIT_EMBARGO = WINDOW_SIZE
+RANDOM_SEED = 42
+# Short Yahoo windows cannot support a 30-day window, 70/15/15 split, and 30-sample embargo.
+ALLOWED_PERIODS = ("2y", "5y", "10y", "max")
 
 EPOCHS = 50
 BATCH_SIZE = 32

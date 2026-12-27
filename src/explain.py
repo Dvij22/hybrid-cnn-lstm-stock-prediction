@@ -11,6 +11,18 @@ import shap
 
 from src.preprocess import invert_close
 
+
+def shap_sample_sizes(
+    n_train: int,
+    n_test: int,
+    n_background: int = 80,
+    n_explain: int = 60,
+) -> tuple[int, int]:
+    """Cap SHAP background/explain counts to the available train and test rows."""
+    if n_train < 1 or n_test < 1:
+        raise ValueError("SHAP needs at least one training window and one test window.")
+    return min(n_background, n_train), min(n_explain, n_test)
+
 PAL = {
     "bg": "#0F1117",
     "panel": "#1A1D27",
@@ -75,6 +87,9 @@ class StockXAI:
         if self._shap_importance is not None:
             return self._shap_importance
 
+        n_background, n_explain = shap_sample_sizes(
+            len(self.X_train), len(self.X_test), n_background, n_explain
+        )
         bg = self.X_train[:n_background].reshape(n_background, -1)
         expl = self.X_test[:n_explain].reshape(n_explain, -1)
 
