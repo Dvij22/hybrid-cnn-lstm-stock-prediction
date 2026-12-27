@@ -1,8 +1,9 @@
-"""Next-day forecast plus optional news sentiment from VADER and Ollama."""
+"""Cached-model forecast bands plus optional news sentiment from VADER and Ollama."""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+import logging
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote_plus
 from xml.etree import ElementTree
@@ -13,9 +14,13 @@ import requests
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
 from config import N_FORECAST_DAYS, OLLAMA_MODEL, OLLAMA_URL, TOP_NEWS, WINDOW_SIZE
+from src.baselines import drift_returns, persistence_returns, predict_sklearn_returns
+from src.calendar import next_trading_days
 from src.data import OHLCV_COLS, engineer_features
-from src.preprocess import invert_close
+from src.features import append_close_bar, currency_symbol
+from src.uncertainty import conformal_quantile, return_band, widen_residual_band
 
+logger = logging.getLogger("cnn_lstm.sentiment")
 _vader = SentimentIntensityAnalyzer()
 INDIA_NEWS_NAMES = {
     "RELIANCE": "Reliance Industries",
@@ -27,58 +32,53 @@ INDIA_NEWS_NAMES = {
 }
 
 
-def next_trading_days(from_date, n: int) -> list[pd.Timestamp]:
-    """Return the next n weekdays after from_date."""
-    dates, cursor = [], pd.Timestamp(from_date)
-    while len(dates) < n:
-        cursor += timedelta(days=1)
-        if cursor.weekday() < 5:
-            dates.append(cursor)
-    return dates
-
-
-def append_forecast_bar(ohlcv: pd.DataFrame, date, close: float) -> pd.DataFrame:
-    """Append a synthetic OHLCV bar so the next window can be rebuilt."""
-    prev_close = float(ohlcv["Close"].iloc[-1])
-    typical_range = float((ohlcv["High"] - ohlcv["Low"]).tail(14).mean())
-    if not np.isfinite(typical_range) or typical_range <= 0:
-        typical_range = max(abs(close) * 0.01, 0.01)
-
-    high = max(prev_close, close) + 0.15 * typical_range
-    low = min(prev_close, close) - 0.15 * typical_range
-    volume = float(ohlcv["Volume"].tail(20).median())
-    row = pd.DataFrame(
-        {
-            "Open": [prev_close],
-            "High": [high],
-            "Low": [low],
-            "Close": [float(close)],
-            "Volume": [volume],
-        },
-        index=[pd.Timestamp(date)],
-    )
-    return pd.concat([ohlcv[OHLCV_COLS], row])
-
-
 def build_current_window(df, scaler, feature_cols, window_size=WINDOW_SIZE):
     recent = df[feature_cols].tail(window_size).copy()
     scaled = scaler.transform(recent.values)
     return scaled.reshape(1, window_size, len(feature_cols))
 
 
-def predict_next_days(model, df, scaler, feature_cols, target_idx, n_days=N_FORECAST_DAYS, window_size=WINDOW_SIZE):
-    """Forecast the next n closes, rolling a synthetic bar forward after each day."""
+def predict_window_return(champion: str, model, window: np.ndarray, train_returns=None) -> float:
+    """Return the champion's next-day log-return forecast for one window."""
+    if champion == "persistence":
+        return float(persistence_returns(1)[0])
+    if champion == "drift":
+        return float(drift_returns(train_returns if train_returns is not None else [0.0], 1)[0])
+    if champion in {"ridge", "gbdt"}:
+        return float(predict_sklearn_returns(model, window)[0])
+    if champion == "cnn_lstm":
+        from src.model import predict_cnn_returns
+
+        return float(predict_cnn_returns(model, window)[0])
+    raise ValueError(f"Unknown champion model: {champion}")
+
+
+def predict_next_days(
+    champion,
+    model,
+    df,
+    scaler,
+    feature_cols,
+    residuals,
+    ticker: str,
+    n_days=N_FORECAST_DAYS,
+    window_size=WINDOW_SIZE,
+    train_returns=None,
+):
+    """Forecast the next n closes with widening residual bands. No fake candles."""
     work_ohlcv = df[OHLCV_COLS].copy()
     work_df = df.copy()
     last_known_close = float(df["Close"].iloc[-1])
     previous_close = last_known_close
-    future_dates = next_trading_days(df.index[-1], n_days)
+    future_dates = next_trading_days(df.index[-1], n_days, ticker=ticker)
+    quantile = conformal_quantile(residuals)
     predictions = []
 
     for i, future_date in enumerate(future_dates):
         window = build_current_window(work_df, scaler, feature_cols, window_size)
-        scaled_pred = float(model.predict(window, verbose=0)[0][0])
-        dollar_price = float(invert_close([scaled_pred], scaler, feature_cols, target_idx)[0])
+        predicted_return = predict_window_return(champion, model, window, train_returns=train_returns)
+        band = return_band(previous_close, predicted_return, widen_residual_band(quantile, i + 1))
+        dollar_price = band["price"]
         change = dollar_price - previous_close
         change_pct = (change / previous_close) * 100
         predictions.append(
@@ -87,6 +87,8 @@ def predict_next_days(model, df, scaler, feature_cols, target_idx, n_days=N_FORE
                 "date": future_date.strftime("%Y-%m-%d"),
                 "weekday": future_date.strftime("%A"),
                 "price": round(dollar_price, 2),
+                "low": round(band["low"], 2),
+                "high": round(band["high"], 2),
                 "last_close": round(last_known_close, 2),
                 "previous_close": round(previous_close, 2),
                 "change": round(change, 2),
@@ -95,7 +97,7 @@ def predict_next_days(model, df, scaler, feature_cols, target_idx, n_days=N_FORE
         )
         previous_close = dollar_price
         if i < n_days - 1:
-            work_ohlcv = append_forecast_bar(work_ohlcv, future_date, dollar_price)
+            work_ohlcv = append_close_bar(work_ohlcv, future_date, dollar_price)
             work_df = engineer_features(work_ohlcv)
     return predictions
 
@@ -142,7 +144,7 @@ def parse_google_news_rss(xml_text: str | bytes, max_articles: int = 10) -> list
 
 
 def fetch_yahoo_news(ticker, max_articles=10) -> tuple[list[dict], str]:
-    print(f"  Fetching news for {ticker} from Yahoo Finance...", end=" ", flush=True)
+    logger.info("Fetching news for %s from Yahoo Finance", ticker)
     try:
         raw = yf_news(ticker)
         articles = []
@@ -164,16 +166,16 @@ def fetch_yahoo_news(ticker, max_articles=10) -> tuple[list[dict], str]:
                         "link": item.get("link") or item.get("url") or "",
                     }
                 )
-        print(f"found {len(articles)} articles.")
+        logger.info("Yahoo Finance returned %s headline(s) for %s", len(articles), ticker)
         return articles, f"Yahoo Finance returned {len(articles)} headline(s)."
     except Exception as exc:
-        print(f"failed ({exc}).")
+        logger.warning("Yahoo Finance unavailable for %s: %s", ticker, exc)
         return [], f"Yahoo Finance unavailable: {exc}"
 
 
 def fetch_google_news(ticker, max_articles=10) -> tuple[list[dict], str]:
     """Fetch free Google News RSS headlines. No API key is required."""
-    print(f"  Fetching news for {ticker} from Google News RSS...", end=" ", flush=True)
+    logger.info("Fetching news for %s from Google News RSS", ticker)
     symbol = ticker.upper().strip()
     if symbol.endswith(".NS") or symbol.endswith(".BO"):
         base = symbol.rsplit(".", 1)[0]
@@ -197,10 +199,10 @@ def fetch_google_news(ticker, max_articles=10) -> tuple[list[dict], str]:
         )
         response.raise_for_status()
         articles = parse_google_news_rss(response.content, max_articles=max_articles)
-        print(f"found {len(articles)} articles.")
+        logger.info("Google News returned %s headline(s) for %s", len(articles), ticker)
         return articles, f"Google News returned {len(articles)} headline(s)."
     except Exception as exc:
-        print(f"failed ({exc}).")
+        logger.warning("Google News unavailable for %s: %s", ticker, exc)
         return [], f"Google News unavailable: {exc}"
 
 
@@ -255,26 +257,28 @@ def _vader_score(title):
     return {"compound": round(compound, 3), "label": label}
 
 
-def _ask_ollama_verdict(articles: list, ticker: str) -> str:
+def _ask_ollama_context(articles: list, ticker: str) -> str:
     if not articles:
         return "UNCERTAIN — no headlines available to analyse."
 
-    headlines_text = "\n".join(f"{i + 1}. {a['title']}" for i, a in enumerate(articles))
-    prompt = f"""You are a financial analyst. You will be given a list of recent news headlines about {ticker} stock.
+    headlines_text = "\n".join(
+        f"{i + 1}. [{article.get('published', 'unknown')}] {article['title']}" for i, article in enumerate(articles)
+    )
+    prompt = f"""You are a news desk assistant. You will be given dated headlines about {ticker}.
 
-Read all the headlines carefully and decide whether the overall news sentiment suggests the stock price will go UP or DOWN in the near term.
+Summarize the news context and risk tone. Do not forecast the stock price, do not say the price will go up or down, and do not give a buy or sell view.
 
 Headlines:
 {headlines_text}
 
 Instructions:
-- Respond with exactly ONE of these three words first: UP, DOWN, or UNCERTAIN
-- Then write ONE sentence (max 20 words) explaining the main reason
+- Respond with exactly one line
+- Start with CONTEXT
+- Then write ONE sentence (max 25 words) about the dated headlines
 - Do not write anything else
-- Do not use bullet points or lists
-- Example format: UP — Strong earnings beat and positive analyst upgrades suggest buying momentum.
+- Example: CONTEXT — Dated headlines focus on product news and mixed analyst comments.
 
-Your verdict:"""
+Your context:"""
 
     try:
         response = requests.post(
@@ -293,31 +297,45 @@ Your verdict:"""
     except requests.exceptions.ConnectionError:
         return "UNCERTAIN — Ollama not running. Start with: ollama serve"
     except Exception as exc:
+        logger.warning("Ollama unavailable for %s: %s", ticker, exc)
         return f"UNCERTAIN — could not reach Ollama: {exc}"
 
 
 def build_sentiment_report(
+    champion,
     model,
     df,
     scaler,
     feature_cols,
-    target_idx,
+    residuals,
     ticker,
     n_days=N_FORECAST_DAYS,
     top_news=TOP_NEWS,
     window_size=WINDOW_SIZE,
     fetch_news: bool = True,
+    train_returns=None,
 ) -> dict:
-    """Return the multi-day forecast and optional news commentary."""
+    """Return the multi-day forecast bands and a dated news context sidecar."""
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     last_close = float(df["Close"].iloc[-1])
     last_date = df.index[-1].strftime("%Y-%m-%d")
-    predictions = predict_next_days(model, df, scaler, feature_cols, target_idx, n_days, window_size)
+    predictions = predict_next_days(
+        champion,
+        model,
+        df,
+        scaler,
+        feature_cols,
+        residuals,
+        ticker,
+        n_days,
+        window_size,
+        train_returns=train_returns,
+    )
 
     news_bundle = fetch_news_bundle(ticker, max_articles=top_news) if fetch_news else {"articles": [], "sources": {}}
     articles = news_bundle["articles"]
     scored_articles = [{**article, "vader": _vader_score(article["title"])} for article in articles]
-    llm_verdict = _ask_ollama_verdict(articles, ticker) if fetch_news else "UNCERTAIN — news lookup skipped."
+    llm_verdict = _ask_ollama_context(articles, ticker) if fetch_news else "UNCERTAIN — news lookup skipped."
 
     if scored_articles:
         avg = float(np.mean([article["vader"]["compound"] for article in scored_articles]))
@@ -330,22 +348,6 @@ def build_sentiment_report(
     else:
         avg = 0.0
         vader_overall = "NEUTRAL"
-
-    first = predictions[0] if predictions else None
-    agreement = "uncertain"
-    if first is not None:
-        pred_up = first["change"] >= 0
-        verdict_upper = llm_verdict.upper()
-        news_up = verdict_upper.startswith("UP")
-        news_down = verdict_upper.startswith("DOWN")
-        if pred_up and news_up:
-            agreement = "agree_up"
-        elif (not pred_up) and news_down:
-            agreement = "agree_down"
-        elif pred_up and news_down:
-            agreement = "conflict_model_up"
-        elif (not pred_up) and news_up:
-            agreement = "conflict_model_down"
 
     history = [
         {
@@ -365,97 +367,52 @@ def build_sentiment_report(
         "vader_overall": vader_overall,
         "vader_average": round(avg, 3),
         "llm_verdict": llm_verdict,
-        "agreement": agreement,
+        "agreement": "sidecar",
+        "sidecar": True,
+        "news_role": "dated context and risk tone, not a second price forecast",
     }
 
 
 def print_sentiment_report(ticker: str, report: dict) -> None:
-    """Print the forecast and news commentary in the original CLI layout."""
-    print(f"\n  {ticker}  —  FORWARD PREDICTION + NEWS SENTIMENT")
-    print(f"  Run date         : {report['run_date']}")
-    print(f"  Last known close : ${report['last_close']:.2f}  ({report['last_date']})")
-    print(f"  Predicting       : next {len(report['predictions'])} trading day(s)")
-    print("\n  Computing model predictions...")
+    """Log the forecast bands and news sidecar in the CLI layout."""
+    symbol = currency_symbol(ticker)
+    logger.info("%s forward bands + dated news context", ticker)
+    logger.info("Run date: %s", report["run_date"])
+    logger.info("Last known close: %s%.2f (%s)", symbol, report["last_close"], report["last_date"])
+    logger.info("Predicting next %s trading day(s)", len(report["predictions"]))
 
     for prediction in report["predictions"]:
         sign = "+" if prediction["change"] >= 0 else ""
-        print(f"\n  DAY {prediction['day']}  —  {prediction['date']} ({prediction['weekday']})")
-        print(f"  Predicted close  : ${prediction['price']:.2f}")
-        print(
-            f"  Previous close   : ${prediction['previous_close']:.2f}  "
-            f"({sign}{prediction['change']:.2f} / {sign}{prediction['change_pct']:.2f}%)"
+        logger.info(
+            "Day %s %s (%s): %s%.2f  band %s%.2f–%s%.2f  (%s%.2f / %s%.2f%%)",
+            prediction["day"],
+            prediction["date"],
+            prediction["weekday"],
+            symbol,
+            prediction["price"],
+            symbol,
+            prediction["low"],
+            symbol,
+            prediction["high"],
+            sign,
+            prediction["change"],
+            sign,
+            prediction["change_pct"],
         )
 
-    first = report["predictions"][0] if report["predictions"] else None
-    if first is not None:
-        pred_up = first["change"] >= 0
-        print()
-        print(f"  Model prediction : {'UP' if pred_up else 'DOWN'}")
-        print(f"  News verdict     : {report['llm_verdict']}")
-        print()
-        agreement = report["agreement"]
-        if agreement == "agree_up":
-            print("  Both model and news agree the price will go UP")
-        elif agreement == "agree_down":
-            print("  Both model and news agree the price will go DOWN")
-        elif agreement == "conflict_model_up":
-            print("  Model says UP but news suggests DOWN — signals conflict")
-        elif agreement == "conflict_model_down":
-            print("  Model says DOWN but news suggests UP — signals conflict")
-        else:
-            print("  News is UNCERTAIN — no strong directional signal from headlines")
-
-    print(f"\n  CURRENT HEADLINES FOR {ticker}  —  {report['run_date']}")
-    print("  VADER scores shown as reference only.")
-    print("  Ollama read all headlines independently above.")
-
+    logger.info("News sidecar is context only, not a price forecast: %s", report["llm_verdict"])
     if not report["articles"]:
-        print(f"  No news available for {ticker}.")
+        logger.info("No news available for %s", ticker)
         return
 
     for i, article in enumerate(report["articles"], 1):
         vader = article["vader"]
-        title = article["title"]
-        title = title[:54] + "…" if len(title) > 54 else title
-        print(f"  {i}. {title}")
-        meta = []
-        if article.get("source"):
-            meta.append(article["source"])
-        if article.get("publisher"):
-            meta.append(article["publisher"])
-        if article.get("published"):
-            meta.append(article["published"])
-        if meta:
-            print(f"     {' · '.join(meta)}")
-        print(f"     VADER: {vader['label']}  ({vader['compound']:+.3f})")
-        print()
-
-    print(f"  VADER overall  : {report['vader_overall']}  ({report['vader_average']:+.3f})  — reference only")
-    print(f"  Ollama verdict : {report['llm_verdict']}\n")
-
-
-def predict_with_sentiment(
-    model,
-    df,
-    scaler,
-    feature_cols,
-    target_idx,
-    ticker,
-    n_days=N_FORECAST_DAYS,
-    top_news=TOP_NEWS,
-    window_size=WINDOW_SIZE,
-):
-    report = build_sentiment_report(
-        model=model,
-        df=df,
-        scaler=scaler,
-        feature_cols=feature_cols,
-        target_idx=target_idx,
-        ticker=ticker,
-        n_days=n_days,
-        top_news=top_news,
-        window_size=window_size,
-        fetch_news=True,
-    )
-    print_sentiment_report(ticker, report)
-    return report["predictions"]
+        logger.info(
+            "%s. %s | %s | VADER %s (%.3f)",
+            i,
+            article["title"],
+            article.get("published", "today"),
+            vader["label"],
+            vader["compound"],
+        )
+    logger.info("VADER overall: %s (%.3f) — reference only", report["vader_overall"], report["vader_average"])

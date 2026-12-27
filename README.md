@@ -1,18 +1,17 @@
 # Hybrid CNN-LSTM Stock Price Prediction
 
-A course project that predicts the next trading day’s closing price with a hybrid **CNN-LSTM** model. The CNN layer looks for short local patterns. The LSTM layers remember the recent price sequence. The default example uses about five years of daily **AAPL** data from Yahoo Finance.
-
-This repository is the cleaned, multi-file version of the original single notebook.
+A local research tool that forecasts the next trading day’s return, then reconstructs a chart price from the previous close. Persistence, drift, Ridge, and gradient boosting stay first-class. A hybrid **CNN-LSTM** is promoted only when walk-forward skill beats those baselines. The default example uses about five years of daily **AAPL** data from Yahoo Finance.
 
 **This is a learning project, not investment advice.** It does not tell you what to buy or sell.
 
 ## What the model does
 
 1. Downloads daily open, high, low, close, and volume.
-2. Adds simple features: log return, RSI, ATR, and lagged returns.
-3. Builds 30-day windows and predicts the next close.
-4. Reports how close the predicted prices were.
-5. Optionally explains one prediction and reads recent headlines.
+2. Builds decision-time return and volatility features. Raw prices stay available for charts.
+3. Builds 30-day windows and predicts the next log return.
+4. Compares walk-forward skill against persistence, drift, Ridge, and GBDT.
+5. Caches the champion model and reports reconstructed-price error, direction, and residual bands.
+6. Optionally reads dated headlines as context. News is not a second price forecast.
 
 ## Project layout
 
@@ -22,15 +21,18 @@ hybrid-cnn-lstm-stock-prediction/
 ├── config.py               # Ticker, window size, training settings
 ├── requirements.txt
 ├── src/
-│   ├── data.py             # Download prices and build features
-│   ├── preprocess.py       # Scale data and make 30-day windows
+│   ├── data.py             # Download prices
+│   ├── features.py         # Return and volatility features
+│   ├── preprocess.py       # Scale features and make 30-day windows
+│   ├── baselines.py        # Persistence, drift, Ridge, GBDT, walk-forward
 │   ├── model.py            # CNN-LSTM architecture
+│   ├── registry.py         # Cached champion, scaler, and metadata
 │   ├── plots.py            # Correlation and RSI charts
 │   ├── evaluate.py         # Test metrics and prediction chart
-│   ├── explain.py          # SHAP and single-prediction explanation
-│   └── sentiment.py        # Next-day forecast + news sentiment
-├── outputs/                # Saved charts
-└── models/                 # Saved trained model
+│   ├── explain.py          # Optional SHAP and residual-band explanation
+│   └── sentiment.py        # Forecast bands + news context sidecar
+├── outputs/                # Saved charts and job status
+└── models/                 # Cached champion artifacts
 ```
 
 ## Setup
@@ -68,11 +70,17 @@ A quieter run that only trains and scores the model:
 python main.py --ticker AAPL --skip-eda --skip-xai --skip-sentiment --no-show
 ```
 
+Load a cached champion without retraining:
+
+```bash
+python main.py --ticker AAPL --forecast --skip-sentiment --no-show
+```
+
 Change the stock with `--ticker`, for example `--ticker MSFT`.
 
 ## Frontend
 
-The dashboard lets you pick a ticker, retrain from scratch, and view the same metrics, charts, SHAP explanation, 7-day forecast, and news commentary in the browser.
+The dashboard lets you pick a ticker, start an explicit retrain job, and view metrics, charts, forecast bands, and news context in the browser. Cached forecast loading from the UI is Phase 3 work; the API already exposes `POST /api/forecast`.
 
 Install the React app once:
 
@@ -114,7 +122,7 @@ The model tracks the overall AAPL path on the test days. The loss chart shows tr
 
 ### Which features mattered
 
-SHAP ranks the inputs by how much they moved the prediction. Recent price fields such as Open, Low, Close, and High are the strongest.
+SHAP ranks the return and volatility inputs by how much they moved the prediction. It runs on the CLI path, not the interactive API hot path.
 
 ![AAPL SHAP feature importance](outputs/AAPL_shap.png)
 
@@ -134,7 +142,7 @@ The test report prints:
 - **Directional accuracy**: how often the predicted close and the actual close moved the same way versus the previous close. A flat close (`close == previous close`) counts as its own class. Near 50% is close to guessing.
 - **Persistence / drift MAE** and **skill vs persistence**: whether the model beat a naive “tomorrow equals today” forecast. Positive skill means lower error than that baseline.
 
-Charts are written to `outputs/`. The trained model is written to `models/`. Scores are saved in `outputs/{TICKER}_metrics.json` and copied to `outputs/metrics.json` for the latest run.
+Charts are written to `outputs/`. The champion model, scaler, and metadata are written to `models/{TICKER}/`. Scores are saved in `outputs/{TICKER}_metrics.json` and copied to `outputs/metrics.json` for the latest run.
 
 ## Notes on the original results
 

@@ -5,6 +5,7 @@ pandas_ta==0.4.71b0
 matplotlib==3.10.6
 seaborn==0.13.2
 scikit-learn==1.7.2
+joblib==1.5.2
 tensorflow==2.20.0
 shap==0.50.0
 vaderSentiment==3.3.2

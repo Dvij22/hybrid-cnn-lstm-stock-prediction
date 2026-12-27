@@ -1,15 +1,18 @@
-"""Score the trained model and plot actual vs predicted prices."""
+"""Score forecasts and plot actual vs predicted prices."""
 
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 from sklearn.metrics import mean_absolute_error, r2_score
 
-from src.preprocess import invert_close
+from src.features import reconstruct_closes
+
+logger = logging.getLogger("cnn_lstm.evaluate")
 
 
 def move_sign(close, prev_close) -> np.ndarray:
@@ -78,19 +81,15 @@ def compute_metrics(y_true, y_pred, prev_close, train_close) -> dict[str, float]
     }
 
 
-def score_predictions(
-    model,
-    X_test,
-    y_test,
-    scaler,
-    feature_cols,
-    target_idx,
-    prev_close,
-    train_close,
-) -> dict:
-    """Return dollar predictions, actuals, and headline metrics."""
-    y_pred = invert_close(model.predict(X_test, verbose=0), scaler, feature_cols, target_idx)
-    y_true = invert_close(y_test, scaler, feature_cols, target_idx)
+def closes_from_predicted_returns(prev_close, log_returns) -> np.ndarray:
+    """Rebuild chart prices from previous closes and predicted log returns."""
+    return reconstruct_closes(prev_close, log_returns)
+
+
+def score_return_predictions(y_true_ret, y_pred_ret, prev_close, train_close) -> dict:
+    """Return reconstructed prices and headline metrics."""
+    y_true = reconstruct_closes(prev_close, y_true_ret)
+    y_pred = reconstruct_closes(prev_close, y_pred_ret)
     metrics = compute_metrics(y_true, y_pred, prev_close, train_close)
     return {"metrics": metrics, "actual": y_true, "predicted": y_pred}
 
@@ -130,28 +129,19 @@ def write_metrics_files(output_dir: Path, ticker: str, payload: dict) -> Path:
 
 
 def evaluate_and_plot(
-    model,
-    history,
-    X_test,
-    y_test,
-    scaler,
-    feature_cols,
-    target_idx,
-    ticker: str,
-    output_dir: Path,
+    y_true,
+    y_pred,
     prev_close,
     train_close,
+    ticker: str,
+    output_dir: Path,
+    history=None,
     show: bool = True,
     dates=None,
     period: str | None = None,
 ) -> dict[str, float]:
     """Print regression metrics and save the prediction chart."""
-    scored = score_predictions(
-        model, X_test, y_test, scaler, feature_cols, target_idx, prev_close, train_close
-    )
-    y_true = scored["actual"]
-    y_pred = scored["predicted"]
-    metrics = scored["metrics"]
+    metrics = compute_metrics(y_true, y_pred, prev_close, train_close)
 
     fig, axs = plt.subplots(1, 2, figsize=(16, 5))
     plt.subplots_adjust(wspace=0.2)
@@ -167,19 +157,24 @@ def evaluate_and_plot(
         linestyle=":",
         linewidth=2,
     )
-    axs[0].set_title(f"{ticker}: Price Prediction", fontweight="bold", fontsize=12)
+    axs[0].set_title(f"{ticker}: Price Reconstruction", fontweight="bold", fontsize=12)
     axs[0].set_xlabel("Date" if dates is not None else "Days")
     axs[0].set_ylabel("Price")
     axs[0].legend()
     if dates is not None:
         fig.autofmt_xdate()
 
-    axs[1].plot(history.history["loss"], label="Train Loss", color="#FF6B6B", linewidth=2)
-    axs[1].plot(history.history["val_loss"], label="Val Loss", color="#4D96FF", linewidth=2)
-    axs[1].set_title("Model Convergence (Loss)", fontweight="bold", fontsize=12)
-    axs[1].set_xlabel("Epochs")
-    axs[1].set_ylabel("Loss Score")
-    axs[1].legend()
+    if history is not None:
+        axs[1].plot(history.history["loss"], label="Train Loss", color="#FF6B6B", linewidth=2)
+        if "val_loss" in history.history:
+            axs[1].plot(history.history["val_loss"], label="Val Loss", color="#4D96FF", linewidth=2)
+        axs[1].set_title("Model Convergence (Loss)", fontweight="bold", fontsize=12)
+        axs[1].set_xlabel("Epochs")
+        axs[1].set_ylabel("Loss Score")
+        axs[1].legend()
+    else:
+        axs[1].axis("off")
+        axs[1].set_title("No neural training curve for this champion", fontweight="bold", fontsize=12)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     chart_path = output_dir / f"{ticker}_prediction.png"
@@ -188,17 +183,17 @@ def evaluate_and_plot(
         plt.show()
     plt.close(fig)
 
-    print(f"R2 Score: {metrics['r2']:.4f}")
-    print(f"MAPE: {metrics['mape']:.2f}%")
-    print(f"Average price error: {metrics['mae']:.2f}")
-    print(f"Directional Accuracy: {metrics['directional_accuracy']:.2f}%")
-    print(f"Persistence MAE: {metrics['persistence_mae']:.2f}")
-    print(f"Drift MAE: {metrics['drift_mae']:.2f}")
-    print(f"Skill vs persistence: {metrics['skill_vs_persistence']:.4f}")
-    print(f"Saved chart: {chart_path}")
+    logger.info("R2 Score: %.4f", metrics["r2"])
+    logger.info("MAPE: %.2f%%", metrics["mape"])
+    logger.info("Average price error: %.2f", metrics["mae"])
+    logger.info("Directional Accuracy: %.2f%%", metrics["directional_accuracy"])
+    logger.info("Persistence MAE: %.2f", metrics["persistence_mae"])
+    logger.info("Drift MAE: %.2f", metrics["drift_mae"])
+    logger.info("Skill vs persistence: %.4f", metrics["skill_vs_persistence"])
+    logger.info("Saved chart: %s", chart_path)
     payload = {"ticker": ticker, **round_metrics(metrics)}
     if period:
         payload["period"] = period
     metrics_path = write_metrics_files(output_dir, ticker, payload)
-    print(f"Saved metrics: {metrics_path}")
+    logger.info("Saved metrics: %s", metrics_path)
     return metrics

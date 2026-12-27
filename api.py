@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -18,13 +19,14 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from config import ALLOWED_PERIODS, API_HOST, API_PORT, PERIOD, TICKER
+from config import ALLOWED_PERIODS, API_HOST, API_PORT, JOBS_DIR, PERIOD, TICKER
 from src.market import fetch_india_board
-from src.pipeline import run_pipeline
+from src.pipeline import run_forecast, run_pipeline
+from src.registry import validate_ticker
 from src.sentiment import fetch_news_bundle
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("cnn_lstm.api")
-TICKER_PATTERN = re.compile(r"^[A-Z0-9.\-^=]{1,20}$")
 JOB_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 PERIOD_SET = set(ALLOWED_PERIODS)
 FRONTEND_DIST = Path(__file__).resolve().parent / "frontend" / "dist"
@@ -57,11 +59,41 @@ class TrainRequest(BaseModel):
     period: str = Field(default=PERIOD, min_length=2, max_length=8)
 
 
+class ForecastRequest(BaseModel):
+    ticker: str = Field(default=TICKER, min_length=1, max_length=20)
+    period: str | None = Field(default=None, min_length=2, max_length=8)
+    skip_sentiment: bool = False
+
+
 def _normalize_ticker(raw: str) -> str:
-    ticker = raw.strip().upper()
-    if ".." in ticker or not TICKER_PATTERN.match(ticker):
-        raise HTTPException(status_code=400, detail="Enter a Yahoo Finance ticker such as AAPL or RELIANCE.NS.")
-    return ticker
+    try:
+        return validate_ticker(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Enter a Yahoo Finance ticker such as AAPL or RELIANCE.NS.") from exc
+
+
+def _forecast_client_error(exc: Exception) -> HTTPException:
+    """Map known forecast failures to stable client messages."""
+    if isinstance(exc, FileNotFoundError):
+        return HTTPException(status_code=404, detail="No cached model for this ticker. Train first.")
+    message = str(exc)
+    if "Not enough price history" in message:
+        return HTTPException(status_code=400, detail=message)
+    if "training-period mean" in message:
+        return HTTPException(status_code=400, detail="Cached drift model is incomplete. Retrain first.")
+    if "feature contract" in message or "Retrain first" in message:
+        return HTTPException(
+            status_code=400,
+            detail="Cached model does not match the current feature contract. Retrain first.",
+        )
+    if "too short for the embargoed split" in message or message.startswith("Period "):
+        return HTTPException(
+            status_code=400,
+            detail="Use a period of 2y, 5y, 10y, or max so the train/val/test split has enough history.",
+        )
+    if "Yahoo Finance ticker" in message:
+        return HTTPException(status_code=400, detail="Enter a Yahoo Finance ticker such as AAPL or RELIANCE.NS.")
+    return HTTPException(status_code=400, detail="Forecast failed.")
 
 
 def _normalize_period(raw: str) -> str:
@@ -87,10 +119,33 @@ def resolve_frontend_file(full_path: str, dist_dir: Path | None = None) -> Path 
     return None
 
 
+def _jobs_dir() -> Path:
+    path = Path(JOBS_DIR)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _job_path(job_id: str) -> Path:
+    return _jobs_dir() / f"{job_id}.json"
+
+
+def _persist_job(job: dict) -> None:
+    path = _job_path(job["id"])
+    path.write_text(json.dumps(job, default=str) + "\n", encoding="utf-8")
+
+
+def _load_job_from_disk(job_id: str) -> dict | None:
+    path = _job_path(job_id)
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def _set_job(job_id: str, **fields) -> None:
     with _jobs_lock:
-        job = _jobs.setdefault(job_id, {})
+        job = _jobs.setdefault(job_id, {"id": job_id})
         job.update(fields)
+        _persist_job(job)
 
 
 def _run_job(job_id: str, ticker: str, period: str) -> None:
@@ -108,7 +163,7 @@ def _run_job(job_id: str, ticker: str, period: str) -> None:
             ticker=ticker,
             period=period,
             skip_eda=False,
-            skip_xai=False,
+            skip_xai=True,
             skip_sentiment=False,
             show=False,
             save_artifacts=True,
@@ -172,6 +227,25 @@ def india_market() -> dict:
         raise HTTPException(status_code=502, detail="Could not load Indian market quotes.") from exc
 
 
+@app.post("/api/forecast")
+def forecast(payload: ForecastRequest) -> dict:
+    ticker = _normalize_ticker(payload.ticker)
+    period = _normalize_period(payload.period) if payload.period else None
+    try:
+        return run_forecast(
+            ticker=ticker,
+            period=period,
+            skip_sentiment=payload.skip_sentiment,
+            fetch_news=not payload.skip_sentiment,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        logger.exception("Cached forecast failed for %s", ticker)
+        raise _forecast_client_error(exc) from exc
+    except Exception as exc:
+        logger.exception("Cached forecast failed for %s", ticker)
+        raise HTTPException(status_code=500, detail="Forecast failed.") from exc
+
+
 @app.post("/api/jobs")
 def start_job(payload: TrainRequest) -> dict:
     ticker = _normalize_ticker(payload.ticker)
@@ -205,6 +279,10 @@ def get_job(job_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Unknown training job.")
     with _jobs_lock:
         job = _jobs.get(job_id)
+        if job is None:
+            job = _load_job_from_disk(job_id)
+            if job is not None:
+                _jobs[job_id] = job
         if job is None:
             raise HTTPException(status_code=404, detail="Unknown training job.")
         return {

@@ -26,21 +26,23 @@ OLLAMA_MODEL = "phi3"
 OLLAMA_URL = "http://localhost:11434/api/generate"
 
 FEATURE_COLS = [
-    "Open",
-    "High",
-    "Low",
-    "Close",
-    "Volume",
     "Log_Return",
-    "RSI_14",
-    "ATR_14",
     "Lag_Return_1",
     "Lag_Return_2",
     "Lag_Return_3",
+    "Realized_Vol_10",
+    "RSI_14",
+    "Volume_Z_20",
 ]
+TARGET_COL = "Log_Return"
+WALK_FORWARD_FOLDS = 3
+WALK_FORWARD_TEST_SIZE = 40
+WALK_FORWARD_CNN_EPOCHS = 8
+CONFORMAL_ALPHA = 0.10
 
 OUTPUT_DIR = "outputs"
 MODEL_DIR = "models"
+JOBS_DIR = "outputs/jobs"
 
 API_HOST = "127.0.0.1"
 API_PORT = 8000

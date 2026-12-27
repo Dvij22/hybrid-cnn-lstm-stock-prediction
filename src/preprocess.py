@@ -1,4 +1,4 @@
-"""Turn a price table into scaled sliding-window samples."""
+"""Turn a feature table into scaled sliding-window samples."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 from sklearn.preprocessing import MinMaxScaler
 
-from config import FEATURE_COLS, SPLIT_EMBARGO, TRAIN_FRACTION, VAL_FRACTION, WINDOW_SIZE
+from config import FEATURE_COLS, SPLIT_EMBARGO, TARGET_COL, TRAIN_FRACTION, VAL_FRACTION, WINDOW_SIZE
 
 
 class PreparedSplit(NamedTuple):
@@ -22,18 +22,10 @@ class PreparedSplit(NamedTuple):
     y_test: np.ndarray
     scaler: MinMaxScaler
     feature_cols: list[str]
-    target_idx: int
     train_target_idx: np.ndarray
     val_target_idx: np.ndarray
     test_target_idx: np.ndarray
-
-
-def invert_close(values, scaler: MinMaxScaler, feature_cols: list[str], target_idx: int) -> np.ndarray:
-    """Convert scaled close predictions back to dollar prices."""
-    arr = np.asarray(values).reshape(-1)
-    dummy = np.zeros((len(arr), len(feature_cols)))
-    dummy[:, target_idx] = arr
-    return scaler.inverse_transform(dummy)[:, target_idx]
+    close: np.ndarray
 
 
 def split_sample_bounds(
@@ -96,6 +88,16 @@ def require_history(df: pd.DataFrame, window_size: int = WINDOW_SIZE) -> None:
         )
 
 
+def make_windows(features: np.ndarray, target: np.ndarray, window_size: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build windows that end the day before each target row."""
+    windows, targets, target_rows = [], [], []
+    for i in range(window_size, len(features)):
+        windows.append(features[i - window_size : i])
+        targets.append(target[i])
+        target_rows.append(i)
+    return np.array(windows), np.array(targets), np.array(target_rows)
+
+
 def preprocess_data(
     df: pd.DataFrame,
     window_size: int = WINDOW_SIZE,
@@ -103,12 +105,17 @@ def preprocess_data(
     val_fraction: float = VAL_FRACTION,
     embargo: int = SPLIT_EMBARGO,
 ) -> PreparedSplit:
-    """Fit the scaler on the training period, then build embargoed time splits."""
+    """Fit the feature scaler on the training period, then build embargoed time splits."""
     feature_cols = list(FEATURE_COLS)
-    data = df[feature_cols].copy()
-    require_history(data, window_size=window_size)
+    missing = [col for col in feature_cols + [TARGET_COL, "Close"] if col not in df.columns]
+    if missing:
+        raise ValueError(f"Missing required columns: {missing}")
+    require_history(df, window_size=window_size)
+    features = df[feature_cols].copy()
+    target = df[TARGET_COL].to_numpy(dtype=float)
+    close = df["Close"].to_numpy(dtype=float)
 
-    target_rows = np.arange(window_size, len(data))
+    target_rows = np.arange(window_size, len(df))
     train_slice, val_slice, test_slice = split_sample_bounds(
         len(target_rows),
         train_fraction=train_fraction,
@@ -121,17 +128,9 @@ def preprocess_data(
 
     scaler = MinMaxScaler(feature_range=(0, 1))
     train_end_row = int(train_target_idx[-1])
-    scaler.fit(data.iloc[: train_end_row + 1])
-    scaled_data = scaler.transform(data)
-
-    target_idx = feature_cols.index("Close")
-    windows, targets = [], []
-    for i in range(window_size, len(scaled_data)):
-        windows.append(scaled_data[i - window_size : i])
-        targets.append(scaled_data[i, target_idx])
-
-    X = np.array(windows)
-    y = np.array(targets)
+    scaler.fit(features.iloc[: train_end_row + 1])
+    scaled = scaler.transform(features)
+    X, y, _ = make_windows(scaled, target, window_size)
     return PreparedSplit(
         X[train_slice],
         y[train_slice],
@@ -141,8 +140,8 @@ def preprocess_data(
         y[test_slice],
         scaler,
         feature_cols,
-        target_idx,
         train_target_idx,
         val_target_idx,
         test_target_idx,
+        close,
     )

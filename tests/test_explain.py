@@ -10,7 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from src.explain import shap_sample_sizes
+from src.explain import confidence_from_band, shap_sample_sizes
 
 
 def test_shap_sample_sizes_cap_to_available_train_and_test_rows():
@@ -21,3 +21,9 @@ def test_shap_sample_sizes_cap_to_available_train_and_test_rows():
 def test_shap_sample_sizes_reject_empty_splits():
     with pytest.raises(ValueError, match="at least one training window"):
         shap_sample_sizes(0, 10)
+
+
+def test_confidence_from_band_uses_percent_of_price():
+    assert confidence_from_band(100.0, 99.5, 100.5) == "low"
+    assert confidence_from_band(100.0, 98.0, 101.0) == "moderate"
+    assert confidence_from_band(2500.0, 2400.0, 2600.0) == "high"

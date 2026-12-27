@@ -12,13 +12,16 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from config import FEATURE_COLS, SPLIT_EMBARGO, TRAIN_FRACTION, VAL_FRACTION, WINDOW_SIZE
-from src.preprocess import invert_close, min_history_rows, preprocess_data, split_sample_bounds
+from config import FEATURE_COLS, SPLIT_EMBARGO, TARGET_COL, TRAIN_FRACTION, VAL_FRACTION, WINDOW_SIZE
+from src.features import reconstruct_closes
+from src.preprocess import min_history_rows, preprocess_data, split_sample_bounds
 
 
 def _sample_frame(n: int = 800) -> pd.DataFrame:
     rng = np.random.default_rng(0)
     close = 100 + np.cumsum(rng.normal(0, 1, n))
+    log_return = np.zeros(n)
+    log_return[1:] = np.log(close[1:] / close[:-1])
     return pd.DataFrame(
         {
             "Open": close,
@@ -26,12 +29,14 @@ def _sample_frame(n: int = 800) -> pd.DataFrame:
             "Low": close - 1,
             "Close": close,
             "Volume": rng.integers(1_000_000, 2_000_000, n),
-            "Log_Return": rng.normal(0, 0.01, n),
+            "Log_Return": log_return,
             "RSI_14": rng.uniform(20, 80, n),
             "ATR_14": rng.uniform(0.5, 2.0, n),
-            "Lag_Return_1": rng.normal(0, 0.01, n),
-            "Lag_Return_2": rng.normal(0, 0.01, n),
-            "Lag_Return_3": rng.normal(0, 0.01, n),
+            "Lag_Return_1": np.roll(log_return, 1),
+            "Lag_Return_2": np.roll(log_return, 2),
+            "Lag_Return_3": np.roll(log_return, 3),
+            "Realized_Vol_10": np.abs(rng.normal(0.01, 0.002, n)),
+            "Volume_Z_20": rng.normal(0, 1, n),
         }
     )
 
@@ -52,7 +57,8 @@ def test_preprocess_shapes_and_time_split():
     n_train = int(n_samples * TRAIN_FRACTION)
     n_val = int(n_samples * VAL_FRACTION)
     assert split.feature_cols == FEATURE_COLS
-    assert split.target_idx == FEATURE_COLS.index("Close")
+    assert TARGET_COL == "Log_Return"
+    assert "Close" not in split.feature_cols
     assert split.X_train.shape[1:] == (WINDOW_SIZE, len(FEATURE_COLS))
     assert len(split.X_train) == train_slice.stop - train_slice.start
     assert len(split.X_val) == val_slice.stop - val_slice.start
@@ -65,10 +71,11 @@ def test_preprocess_shapes_and_time_split():
     assert val_slice.stop == n_train + n_val
     assert test_slice.start == n_train + n_val + SPLIT_EMBARGO
     assert min(len(split.X_train), len(split.X_val), len(split.X_test)) >= 1
+    assert np.allclose(split.y_test, df[TARGET_COL].to_numpy()[split.test_target_idx])
 
-    restored = invert_close(split.y_test, split.scaler, split.feature_cols, split.target_idx)
+    restored = reconstruct_closes(split.close[split.test_target_idx - 1], split.y_test)
     assert restored.shape == split.y_test.shape
-    assert np.all(np.isfinite(restored))
+    assert np.allclose(restored, split.close[split.test_target_idx])
 
 
 def test_split_windows_do_not_share_bars_across_cuts():
